@@ -127,8 +127,11 @@ def split_sentences(text: str, source: str = "论文", structured: bool = False)
             section = detect_section(para, section)
             if pi == 0 and len(para) < 40 and not re.search(r"[。！？；.!?;]", para):
                 section = "标题"
-        for raw in re.split(r"(?<=[。！？；.!?;])\s*", para):
-            raw = raw.strip()
+        # 保护小数点/千分位/版本号，避免 0.617、6,011、v1.0.3 被断句
+        protected = re.sub(r"(?<=\d)\.(?=\d)", "\ue000", para)
+        protected = re.sub(r"(?<=\d),(?=\d)", "\ue001", protected)
+        for raw in re.split(r"(?<=[。！？；.!?;])\s*", protected):
+            raw = raw.strip().replace("\ue000", ".").replace("\ue001", ",")
             norm = normalize(raw)
             if len(norm) >= MIN_SENTENCE:
                 out.append(Sentence(raw, norm, pi, source, section, shingles(norm)))
@@ -149,6 +152,39 @@ def structure_summary(sentences: list[Sentence]) -> list[tuple[str, int, int]]:
 
 def longest_common(a: str, b: str) -> int:
     return difflib.SequenceMatcher(None, a, b, autojunk=False).find_longest_match().size
+
+
+# ---------- 降噪：图表标题 / 变量名 / 章节标题不算高风险 ----------
+CAPTION_RE = re.compile(r"^\s*(图|表|figure|table|fig\.)\s*\d", re.I)
+HEADING_RE = re.compile(
+    r"^\s*(第[一二三四五六七八九十\d]+[章节]|"
+    r"[一二三四五六七八九十]+[、．.]|（[一二三四五六七八九十\d]+）|"
+    r"\d+(\.\d+)*\s+\S{2,20}$)")
+
+
+def noise_reason(sentence) -> str | None:
+    """返回可忽略原因；None 表示正常句子。"""
+    text = sentence.text.strip()
+    if CAPTION_RE.match(text):
+        return "图表标题"
+    if sentence.section == "标题" or HEADING_RE.match(text):
+        return "章节标题"
+    norm = sentence.norm
+    if len(norm) < 20:
+        ascii_n = sum(c.isascii() and c.isalnum() for c in norm)
+        if norm and ascii_n / len(norm) > 0.6:
+            return "变量名/英文短语"
+    if len(norm) < 20 and not re.search(r"[。！？；]", text) and len(text) < 25:
+        return "短标题/片段"
+    return None
+
+
+def _partition_noise(hits):
+    """hits: (sim, longest, a, b) -> (真实命中, 可忽略命中)"""
+    real, ignored = [], []
+    for h in hits:
+        (ignored if noise_reason(h[2]) or noise_reason(h[3]) else real).append(h)
+    return real, ignored
 
 
 def compare(left, right, internal: bool):
@@ -438,17 +474,23 @@ def analyze(thesis_path: Path, ref_paths: list[Path], options: Options | None = 
         ref_hits += compare(body, rs, internal=False)
     ref_hits.sort(key=lambda h: (h[0], h[1]), reverse=True)
 
+    internal, ignored_internal = _partition_noise(internal)
+    ref_hits, ignored_ref = _partition_noise(ref_hits)
     flagged = {id(h[2]) for h in internal + ref_hits
                if h[0] >= HIGH_SIM or h[1] >= 20}
     flagged_chars = sum(len(s.norm) for s in body if id(s) in flagged)
     semantic, semantic_note = semantic_hints(
         sentences, ref_sentences, internal + ref_hits, options.semantic_model)
+    semantic = [(sim, a, b) for sim, a, b in semantic
+                if not noise_reason(a) and not noise_reason(b)]
 
     return {
         "name": thesis_path.name, "options": options, "text": text,
         "sentences": sentences, "body": body, "total_chars": total_chars,
         "structure": structure_summary(sentences),
         "internal": internal, "ref_hits": ref_hits, "ref_count": len(ref_paths),
+        "ignored_count": len(ignored_internal) + len(ignored_ref),
+        "ignored": ignored_internal + ignored_ref,
         "flagged_count": len(flagged), "flagged_ratio": flagged_chars / total_chars,
         "ngram": ngram_sensitivity(sentences, ref_sentences),
         "citation": citation_check(text, sentences),
@@ -460,9 +502,7 @@ def analyze(thesis_path: Path, ref_paths: list[Path], options: Options | None = 
     }
 
 
-DISCLAIMER = ("本地离线预检，只找明显风险，**不等于知网/维普/万方结果，"
-              "也不能预测其重复率或 AIGC 率**。本地指标命名为「字面重合占比"
-              "（对自备库）/ 语义疑似 / AI 特征信号」，与官方分数不可换算。")
+DISCLAIMER = "本地预检非官方结果，不等于知网/维普，不能预测其重复率或 AIGC 率。"
 
 
 def _threshold_lines(r: dict) -> list[str]:
@@ -489,173 +529,227 @@ def _threshold_lines(r: dict) -> list[str]:
     return lines
 
 
-def render_markdown(r: dict) -> str:
-    L = [f"# ThesisPrecheck 预检报告：{r['name']}\n", f"> {DISCLAIMER}\n",
-         "## 总览\n",
-         f"- 正文（不含参考文献段）：{len(r['body'])} 句，约 {r['total_chars']} 字",
-         f"- 高风险句（字面相似度≥{HIGH_SIM:.0%} 或连续相同≥20字）："
-         f"{r['flagged_count']} 句，字面重合占比（对自备库+内部）约 {r['flagged_ratio']:.1%}",
-         f"- 内部重复对：{len(r['internal'])}；与自备参考文献相似对：{len(r['ref_hits'])}"
-         f"（参考文献文件 {r['ref_count']} 份）",
-         f"- 语义疑似（疑似改写）：{len(r['semantic'])} 对；套话命中："
-         f"{sum(r['boiler'].values())} 处\n",
-         "## 文档结构\n",
-         "| 章节 | 句数 | 字数 |", "|---|---|---|"]
-    L += [f"| {name} | {n} | {c} |" for name, n, c in r["structure"]]
-    L.append("\n（参考文献段不计入内部重复与字面重合，避免条目本身造成误报。）\n")
-    L += _threshold_lines(r)
+# ---------- 报告汇总：两张大卡片 + 按风险排序的问题清单 ----------
+def dup_level(ratio: float):
+    """(等级, 颜色名) 健康区 10%±3：≤7% 绿，7–13% 黄，>13% 红。"""
+    if ratio <= 0.07:
+        return "健康", "green"
+    if ratio <= 0.13:
+        return "接近上限", "amber"
+    return "偏高", "red"
 
-    L.append("## 多档 n-gram 敏感性\n")
-    L.append("| n-gram | 共享片段句数 | 字面重合占比（对自备库+内部） |")
+
+def ai_level(r: dict):
+    dist = r["aigc"]["distribution"]
+    total = max(1, sum(dist.values()))
+    high, mid = dist.get("高", 0), dist.get("中", 0)
+    if high >= 2 or high / total > 0.10:
+        return "高", "red"
+    if high >= 1 or mid >= 3 or mid / total > 0.15:
+        return "中", "amber"
+    return "低", "green"
+
+
+def _advice(kind, a, b=None):
+    if kind == "文献撞句":
+        return "核对是否引用：补引用标注，或用自己的话重写并保留出处。"
+    if kind == "语义疑似":
+        return "疑似换词不换义：换结构、加自己的数据/例子，实质性重写。"
+    if kind == "AI信号":
+        return "句长/句式太整齐：长短句错开，删套话，加入具体数据与个人判断。"
+    secs = {a.section, b.section} if b else {a.section}
+    if secs & {"摘要", "绪论"} and "结论" in secs:
+        return "摘要/绪论与结论重复：结论处换说法，只留结论本身，别整句照抄前文。"
+    if a.section == (b.section if b else ""):
+        return "同一章节内重复：删掉一处或合并成一句。"
+    return "两处说法太像：改写其中一处，保留数据、换句式和语序。"
+
+
+def build_issues(r: dict) -> list[dict]:
+    """统一问题清单，按风险从高到低。level: 高/中/低。"""
+    issues = []
+    for kind, hits in (("内部重复", r["internal"]), ("文献撞句", r["ref_hits"])):
+        for sim, longest, a, b in hits:
+            level = "高" if sim >= HIGH_SIM or longest >= 20 else "中"
+            issues.append({
+                "level": level, "kind": kind, "score": sim,
+                "sim_text": f"相似度 {sim:.0%} · 连续相同 {longest} 字",
+                "text": a.text, "where": f"{a.section} 第{a.para + 1}段",
+                "against": f"对照 {b.source} {b.section} 第{b.para + 1}段：{b.text}",
+                "advice": _advice(kind, a, b)})
+    for sim, a, b in r["semantic"]:
+        issues.append({
+            "level": "中" if sim >= 0.35 else "低", "kind": "语义疑似",
+            "score": sim * 0.8, "sim_text": f"语义相似度 {sim:.2f}",
+            "text": a.text, "where": f"{a.section} 第{a.para + 1}段",
+            "against": f"对照 {b.source} 第{b.para + 1}段：{b.text}",
+            "advice": _advice("语义疑似", a, b)})
+    para_text = {}
+    for s in r["body"]:
+        para_text.setdefault(s.para, s.text)
+    for p in r["aigc"]["paras"]:
+        if p["level"] in ("高", "中"):
+            issues.append({
+                "level": p["level"], "kind": "AI信号", "score": 0.4,
+                "sim_text": "；".join(p["reasons"]),
+                "text": para_text.get(p["para"], ""), "where": f"{p['section']} 第{p['para'] + 1}段",
+                "against": "", "advice": _advice("AI信号", type("S", (), {"section": p["section"]})())})
+    rank = {"高": 0, "中": 1, "低": 2}
+    issues.sort(key=lambda i: (rank[i["level"]], -i["score"]))
+    return issues
+
+
+def summary_cards(r: dict) -> dict:
+    d_level, d_color = dup_level(r["flagged_ratio"])
+    a_level, a_color = ai_level(r)
+    dist = r["aigc"]["distribution"]
+    return {
+        "dup_pct": r["flagged_ratio"] * 100, "dup_level": d_level, "dup_color": d_color,
+        "ai_level": a_level, "ai_color": a_color,
+        "ai_detail": f"高信号 {dist.get('高', 0)} 段 · 中信号 {dist.get('中', 0)} 段",
+        "issues": build_issues(r),
+    }
+
+
+LEVEL_ICON = {"高": "🔴", "中": "🟠", "低": "🟡"}
+
+
+def render_markdown(r: dict) -> str:
+    c = summary_cards(r)
+    L = [f"# ThesisPrecheck 预检报告：{r['name']}\n",
+         f"## 查重预检：约 {c['dup_pct']:.1f}%（{c['dup_level']}）",
+         "本地字面重合占比，非知网结果。健康参考约 10%±3（≤7% 绿 / 7–13% 黄 / >13% 红）。\n",
+         f"## AI 预检：信号等级 {c['ai_level']}",
+         f"非 AIGC 率。{c['ai_detail']}；目标 AI 率越低越好、别超过 14%。\n",
+         f"> {DISCLAIMER}\n",
+         f"正文 {len(r['body'])} 句约 {r['total_chars']} 字 · 高风险句 {r['flagged_count']} 句 · "
+         f"内部重复 {len(r['internal'])} 对 · 文献撞句 {len(r['ref_hits'])} 对"
+         f"（参考文献 {r['ref_count']} 份）· 语义疑似 {len(r['semantic'])} 对 · "
+         f"已忽略图表标题/变量名/章节标题等误报 {r.get('ignored_count', 0)} 对\n",
+         "## 问题清单（按风险从高到低）\n"]
+    if not c["issues"]:
+        L.append("✅ 没发现明显问题。\n")
+    for i, it in enumerate(c["issues"][:40], 1):
+        L.append(f"### {LEVEL_ICON[it['level']]} {i}. [{it['kind']}] {it['sim_text']}（{it['where']}）")
+        L.append(f"- 原文：{it['text']}")
+        if it["against"]:
+            L.append(f"- {it['against']}")
+        L.append(f"- 怎么改：{it['advice']}\n")
+    if len(c["issues"]) > 40:
+        L.append(f"（其余 {len(c['issues']) - 40} 条风险较低，未展开）\n")
+    if r.get("ignored_count"):
+        L.append(f"## 可忽略（{r['ignored_count']} 对）\n")
+        L.append("图表标题、变量名/英文短语、章节标题之间的相同属正常，已不计入高风险。\n")
+
+    L += _threshold_lines(r)
+    L.append("## 明细\n")
+    L.append("| 章节 | 句数 | 字数 |")
+    L.append("|---|---|---|")
+    L += [f"| {name} | {n} | {ch} |" for name, n, ch in r["structure"]]
+    L.append("")
+    L.append("| n-gram | 共享片段句数 | 字面重合占比 |")
     L.append("|---|---|---|")
     L += [f"| {d['k']} 字 | {d['sentences']} | {d['ratio']:.1%} |" for d in r["ngram"]]
-    L.append("\n注：民间「连续 13 字算抄袭」无知网官方依据（调研核查），"
-             "13 档仅为自查敏感性参数，不是安全线。\n")
-
-    def section(title, hits, limit=20):
-        L.append(f"## {title}\n")
-        if not hits:
-            L.append("未发现明显问题。\n"); return
-        for sim, longest, a, b in hits[:limit]:
-            level = "🔴" if sim >= HIGH_SIM or longest >= 20 else "🟡"
-            L.append(f"{level} 字面相似度 {sim:.0%}，最长连续相同 {longest} 字")
-            L.append(f"- 你的句子（{a.section}，第{a.para + 1}段）：{a.text}")
-            L.append(f"- 对照（{b.source}，{b.section}，第{b.para + 1}段）：{b.text}\n")
-
-    section("内部重复（自己和自己像）", r["internal"])
-    section("与自备参考文献字面相似", r["ref_hits"])
-
-    L.append("## 语义疑似（疑似改写，与字面重复分开）\n")
-    L.append(f"方法：{r['semantic_note']}。语义相似只能提示「换词不换义」，"
-             "精确率有限，不计入字面重合占比。\n")
-    if r["semantic"]:
-        for sim, a, b in r["semantic"]:
-            L.append(f"🟠 语义相似度 {sim:.2f}")
-            L.append(f"- 你的句子（{a.section}，第{a.para + 1}段）：{a.text}")
-            L.append(f"- 对照（{b.source}，第{b.para + 1}段）：{b.text}\n")
-    else:
-        L.append("未发现明显语义疑似对。\n")
+    L.append("\n注：民间「连续 13 字算抄袭」无知网官方依据，13 档仅为自查敏感性参数。\n")
 
     cit = r["citation"]
-    L.append("## 引用与参考文献双向检查\n")
+    L.append("### 引用检查\n")
     if not cit["has_ref_section"]:
-        L.append("未识别到参考文献表（需有「参考文献」标题 + [n] 条目），跳过双向检查。\n")
+        L.append("未识别到参考文献表（需「参考文献」标题 + [n] 条目），跳过。\n")
     else:
-        L.append(f"- 正文引用编号：{cit['cited'] or '无'}；参考文献表条目：{cit['listed']}")
-        L.append(f"- 漏引（表中有、正文未引用）：{cit['uncited'] or '无'}")
-        L.append(f"- 缺条目（正文引用、表中无）：{cit['missing'] or '无'}")
-        if cit["anomalies"]:
-            L.append("- 疑似格式异常（弱提示，请人工核对 GB/T 7714）：")
-            L += [f"  - [{n}] {issues}：{e}" for n, e, issues in cit["anomalies"]]
-        else:
-            L.append("- 格式线索：条目均含年份与文献类型标识。")
-        L.append("\n提示：引用格式不规范时，官方系统可能识别不出引用、把引用计入复制比；"
-                 "以上仅为线索，不作造假/漏引的武断判定。\n")
+        L.append(f"- 漏引（表中有、正文未引用）：{cit['uncited'] or '无'}；"
+                 f"缺条目（正文引用、表中无）：{cit['missing'] or '无'}")
+        L += [f"- 格式疑似异常 [{n}] {issues}：{e}" for n, e, issues in cit["anomalies"]]
+        L.append("")
 
     high = [h for h in r["internal"] + r["ref_hits"] if h[0] >= HIGH_SIM or h[1] >= 20]
-    L.append("## 网络短语抽查（手动）\n")
-    L.append("⚠️ 点击链接会把该句发送给搜索引擎，未发表的核心句慎搜；"
-             "本工具只生成链接，不自动抓取。\n")
-    seen = set()
-    for _, _, a, _ in high[:10]:
-        if a.text in seen:
-            continue
-        seen.add(a.text)
-        baidu, bing = search_links(a.text)
-        L.append(f"- {a.text[:50]}… [百度精确检索]({baidu}) / [Bing 精确检索]({bing})")
-    if not seen:
-        L.append("- 无高风险句，未生成检索链接。")
-    L.append("")
+    if high:
+        L.append("### 网络短语抽查（手动，点击会把该句发给搜索引擎）\n")
+        seen = set()
+        for _, _, a, _ in high[:5]:
+            if a.text in seen:
+                continue
+            seen.add(a.text)
+            baidu, bing = search_links(a.text)
+            L.append(f"- {a.text[:50]}… [百度精确检索]({baidu}) / [Bing 精确检索]({bing})")
+        L.append("")
 
-    L.append("## 套话提示\n")
-    L += [f"- 「{p}」× {n}" for p, n in r["boiler"].most_common(15)] or ["未命中常见套话。"]
+    if r["boiler"]:
+        L.append("### 套话\n")
+        L += [f"- 「{p}」× {n}" for p, n in r["boiler"].most_common(10)]
+        L.append("")
 
-    aigc = r["aigc"]
-    L.append("\n## AI 特征信号（不是 AIGC 率）\n")
-    L.append("⚠️ 误报声明：检测器对模板化/语言受限的真人写作误报严重"
-             "（同行评审研究中平均误报率曾达 61%）；以下信号只提示「读起来像模板」，"
-             "不证明由 AI 生成，与学校 AIGC 分数不可换算。\n")
-    dist = aigc["distribution"]
-    L.append(f"- 风险段分布：高 {dist.get('高', 0)} 段 / 中 {dist.get('中', 0)} 段 / "
-             f"低 {dist.get('低', 0)} 段")
-    for p in aigc["paras"]:
-        if p["level"] in ("高", "中"):
-            L.append(f"- {'🔴' if p['level'] == '高' else '🟡'} 第{p['para'] + 1}段"
-                     f"（{p['section']}）：{'；'.join(p['reasons'])}")
-    L += [f"- 有 {n} 句以「{k}」开头，句式重复。" for k, n in aigc["repeated_starters"]]
+    L.append("### AI 信号说明\n")
+    L.append("误报声明：模板化真人写作也会触发信号（研究中检测器平均误报率曾达 61%），"
+             "信号只提示「读起来像模板」，不证明 AI 生成。")
+    L += [f"- 有 {n} 句以「{k}」开头，句式重复。" for k, n in r["aigc"]["repeated_starters"]]
     L.append(f"- {r['aigc_classifier_note']}\n")
 
     fee = r["fee"]
-    L.append("## 费用估算（知网个人版口径）\n")
-    L.append(f"- 全文约 {fee['chars']} 字符（按 {fee['units']} 千字符计费，向上取整）")
-    L.append(f"- 查重约 ¥{fee['dup']:.1f}（1.5 元/千字符）；AIGC 约 ¥{fee['aigc']:.1f}"
-             f"（2 元/千字符）；双查约 ¥{fee['total']:.1f}")
-    L.append("- 口径来源：高校图书馆公开转述的知网个人版定价（调研报告 §1），"
-             "以官网实时页为准；学校免费名额优先，留给接近定稿时。\n")
-
-    L.append("## 建议顺序\n")
-    L.append("1. 先改 🔴 字面重合段落：换说法、加自己的数据/例子、该引用的补引用标注。")
-    L.append("2. 核对引用双向检查结果，补漏引/缺条目、修格式。")
-    L.append("3. 处理语义疑似、套话与 AI 特征信号高的段落（实质性重写，而非换词）。")
-    L.append("4. 重新跑一遍本工具确认风险下降；再用免费额度交叉验证（注意上传泄露风险）。")
-    L.append("5. 最后用学校指定系统查一次定稿；学校免费名额优先。")
+    L.append("### 费用估算（知网个人版口径）\n")
+    L.append(f"全文约 {fee['chars']} 字符：查重约 ¥{fee['dup']:.1f}，AIGC 约 ¥{fee['aigc']:.1f}，"
+             f"双查约 ¥{fee['total']:.1f}。学校免费名额优先，留给接近定稿时。\n")
+    L.append("改完红色问题后重跑一遍，确认占比下降，再送正式检测。")
     return "\n".join(L)
 
 
 def render_html(r: dict) -> str:
-    md = render_markdown(r)
-    # 轻量 Markdown→HTML：标题/列表/表格/引用/粗体/链接，单文件离线
-    out, in_table, in_list = [], False, False
-    for line in md.splitlines():
-        esc = html_lib.escape(line)
-        esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
-        esc = re.sub(r"\[(.+?)\]\((https?://[^)]+)\)", r'<a href="\2">\1</a>', esc)
-        if line.startswith("|") and line.endswith("|"):
-            cells = [c.strip() for c in line.strip("|").split("|")]
-            if all(set(c) <= set("-: ") for c in cells):
-                continue
-            tag = "th" if not in_table else "td"
-            if not in_table:
-                out.append("<table>"); in_table = True
-            out.append("<tr>" + "".join(f"<{tag}>{html_lib.escape(c)}</{tag}>"
-                                         for c in cells) + "</tr>")
-            continue
-        if in_table:
-            out.append("</table>"); in_table = False
-        if line.startswith("## "):
-            if in_list: out.append("</ul>"); in_list = False
-            out.append(f"<h2>{esc[3:]}</h2>")
-        elif line.startswith("# "):
-            out.append(f"<h1>{esc[2:]}</h1>")
-        elif line.startswith("> "):
-            out.append(f"<blockquote>{esc[2:]}</blockquote>")
-        elif line.startswith("- ") or line.startswith("  - "):
-            if not in_list: out.append("<ul>"); in_list = True
-            cls = "red" if "🔴" in line else ("amber" if "🟡" in line or "🟠" in line else "")
-            out.append(f'<li class="{cls}">{esc.lstrip("- ").strip()}</li>')
-        elif re.match(r"^\d+\. ", line):
-            out.append(f"<p>{esc}</p>")
-        elif line.strip():
-            if in_list: out.append("</ul>"); in_list = False
-            cls = "red" if line.startswith("🔴") else ("amber" if line[:1] in "🟡🟠" else "")
-            out.append(f'<p class="{cls}">{esc}</p>')
-    if in_table: out.append("</table>")
-    if in_list: out.append("</ul>")
-    body = "\n".join(out)
+    c = summary_cards(r)
+    esc = html_lib.escape
+    colors = {"green": "#2e9e5b", "amber": "#e8a13a", "red": "#e05252"}
+    level_colors = {"高": "#e05252", "中": "#e8863a", "低": "#d9b23a"}
+    issues_html = []
+    for i, it in enumerate(c["issues"][:40], 1):
+        col = level_colors[it["level"]]
+        against = f'<div class="against">{esc(it["against"])}</div>' if it["against"] else ""
+        issues_html.append(
+            f'<div class="issue" style="border-left:6px solid {col}">'
+            f'<div class="head"><span class="badge" style="background:{col}">{it["level"]}风险</span>'
+            f'<b>{i}. {esc(it["kind"])}</b> {esc(it["sim_text"])}'
+            f'<span class="where">{esc(it["where"])}</span></div>'
+            f'<div class="text">{esc(it["text"])}</div>{against}'
+            f'<div class="advice">怎么改：{esc(it["advice"])}</div></div>')
+    if not issues_html:
+        issues_html = ['<div class="issue" style="border-left:6px solid #2e9e5b">'
+                       '✅ 没发现明显问题。</div>']
+    rows = "".join(f"<tr><td>{esc(n)}</td><td>{k}</td><td>{ch}</td></tr>"
+                   for n, k, ch in r["structure"])
+    fee = r["fee"]
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<title>ThesisPrecheck 预检报告：{html_lib.escape(r['name'])}</title>
+<title>ThesisPrecheck 预检报告：{esc(r['name'])}</title>
 <style>
-body{{font-family:system-ui,"Microsoft YaHei",sans-serif;max-width:900px;margin:2em auto;padding:0 1em;line-height:1.7;color:#222}}
-table{{border-collapse:collapse;margin:1em 0}}th,td{{border:1px solid #ccc;padding:.3em .8em}}
-blockquote{{background:#fff8e1;border-left:4px solid #f0ad4e;padding:.6em 1em}}
-.red{{background:#fdecea}}.amber{{background:#fff8e1}}
-.watermark{{position:fixed;right:1em;bottom:1em;color:#999;font-size:.85em;
-border:1px solid #ddd;padding:.3em .7em;border-radius:6px;background:rgba(255,255,255,.9)}}
-@media(prefers-color-scheme:dark){{body{{background:#1a1a1a;color:#ddd}}
-.red{{background:#4a2020}}.amber{{background:#4a3d1a}}blockquote{{background:#333}}}}
+body{{font-family:system-ui,"Microsoft YaHei",sans-serif;max-width:900px;margin:2em auto;padding:0 1em;line-height:1.65;color:#222;background:#fafafa}}
+.card{{border-radius:14px;padding:20px 24px;margin:14px 0;color:#fff}}
+.card .big{{font-size:30px;font-weight:800}}
+.card .sub{{opacity:.92;font-size:14px;margin-top:4px}}
+.disclaimer{{color:#888;font-size:13px}}
+.issue{{background:#fff;border-radius:10px;padding:14px 18px;margin:10px 0;box-shadow:0 1px 4px rgba(0,0,0,.07)}}
+.badge{{color:#fff;border-radius:6px;padding:2px 8px;font-size:12px;margin-right:8px}}
+.where{{color:#999;font-size:13px;margin-left:10px}}
+.text{{margin:8px 0;font-weight:600}}
+.against{{color:#666;font-size:14px}}
+.advice{{color:#2e7d4f;margin-top:6px}}
+table{{border-collapse:collapse;margin:1em 0;background:#fff}}
+th,td{{border:1px solid #ddd;padding:.3em .9em}}
+.watermark{{position:fixed;right:1em;bottom:1em;color:#999;font-size:.85em;border:1px solid #ddd;padding:.3em .7em;border-radius:6px;background:rgba(255,255,255,.92)}}
+@media(prefers-color-scheme:dark){{body{{background:#16181d;color:#e8eaf0}}
+.issue,table{{background:#1e2129}}.against{{color:#aab}}th,td{{border-color:#333}}}}
 </style></head><body>
-{body}
+<h1>ThesisPrecheck 预检报告</h1>
+<p>{esc(r['name'])}</p>
+<div class="card" style="background:{colors[c['dup_color']]}">
+<div class="big">查重预检：约 {c['dup_pct']:.1f}%（{c['dup_level']}）</div>
+<div class="sub">本地字面重合占比，非知网结果 · 健康参考约 10%±3（≤7% 绿 / 7–13% 黄 / &gt;13% 红）</div></div>
+<div class="card" style="background:{colors[c['ai_color']]}">
+<div class="big">AI 预检：信号等级 {c['ai_level']}</div>
+<div class="sub">非 AIGC 率 · {esc(c['ai_detail'])} · 目标越低越好、别超过 14%</div></div>
+<p class="disclaimer">{esc(DISCLAIMER)} 已忽略图表标题/变量名/章节标题等误报 {r.get('ignored_count', 0)} 对。</p>
+<h2>问题清单（按风险从高到低）</h2>
+{''.join(issues_html)}
+<h2>明细</h2>
+<table><tr><th>章节</th><th>句数</th><th>字数</th></tr>{rows}</table>
+<p>费用估算（知网个人版）：查重约 ¥{fee['dup']:.1f}，AIGC 约 ¥{fee['aigc']:.1f}，双查约 ¥{fee['total']:.1f}。</p>
 <div class="watermark">ThesisPrecheck 预检提示 · 非官方检测结果 · 不预测知网/维普百分比</div>
 </body></html>"""
 

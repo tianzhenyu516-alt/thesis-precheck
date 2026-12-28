@@ -181,3 +181,38 @@ class TestReportAndBenchmark(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestNoiseAndSplitting(unittest.TestCase):
+    def test_decimal_and_thousands_not_split(self):
+        text = ("样本企业平均技术效率为0.617，覆盖6,011家上市公司进行分析。"
+                "仪器仪表制造业效率最高（0.823），软件业次之。")
+        sents = split_sentences(text)
+        self.assertEqual(len(sents), 2)
+        self.assertIn("0.617", sents[0].text)
+        self.assertIn("6,011", sents[0].text)
+
+    def test_caption_variable_heading_ignored(self):
+        text = ("图 7 Bootstrap稳健性检验分布\n\n"
+                "图 7 Bootstrap稳健性检验分布\n\n"
+                "Ln TotalAssets\n\nLn Total Assets\n\n"
+                "（七）Bootstrap稳健性检验\n\n（七）Bootstrap稳健性检验\n\n"
+                "智能灌溉系统能够根据土壤含水量自动控制水泵的启停实现节水目标。\n\n"
+                "智能灌溉系统能够根据土壤含水量自动控制水泵的启停实现节水目标。")
+        result = analyze_text(text)
+        self.assertGreaterEqual(result["ignored_count"], 1)
+        for _, _, a, b in result["internal"]:
+            self.assertNotIn("图 7", a.text)
+            self.assertNotIn("TotalAssets", a.text)
+        self.assertTrue(result["internal"])  # 真重复仍报
+
+    def test_summary_cards_and_issues_sorted(self):
+        from precheck import summary_cards
+        result = analyze(ROOT / "examples/sample_thesis.txt",
+                         [ROOT / "examples/refs/ref1.txt"])
+        c = summary_cards(result)
+        self.assertIn(c["dup_color"], ("green", "amber", "red"))
+        self.assertIn(c["ai_level"], ("低", "中", "高"))
+        self.assertTrue(c["issues"])
+        self.assertEqual(c["issues"][0]["level"], "高")
+        self.assertIn("怎么改", render_html(result))

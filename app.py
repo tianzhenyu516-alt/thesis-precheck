@@ -8,9 +8,9 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from precheck import Options, analyze, render_html, render_markdown
+from precheck import Options, analyze, render_html, render_markdown, summary_cards
 
-VERSION = "v0.2.0"
+VERSION = "v0.2.1"
 REPO = "tianzhenyu516-alt/thesis-precheck"
 BG, CARD, CARD2 = "#111318", "#1B1E26", "#232733"
 FG, MUTED, ACCENT = "#F2F4F8", "#9AA3B2", "#FF7A59"
@@ -95,7 +95,7 @@ class App(tk.Tk):
         label(nav, "检", 26, True, ACCENT, bg="#0D0F13").pack(pady=(26, 2))
         label(nav, "ThesisPrecheck", 13, True, bg="#0D0F13").pack()
         label(nav, "论文本地预检", 10, color=MUTED, bg="#0D0F13").pack(pady=(2, 24))
-        for key, text in [("home", "主页"), ("check", "预检"), ("settings", "设置"), ("about", "关于")]:
+        for key, text in [("home", "主页"), ("check", "预检"), ("report", "报告"), ("settings", "设置"), ("about", "关于")]:
             b = tk.Button(nav, text=text, command=lambda k=key: self.show_page(k),
                           relief="flat", bd=0, highlightthickness=0, cursor="hand2", anchor="w",
                           padx=22, pady=11, font=(FONT, 12), bg="#0D0F13", fg=MUTED,
@@ -106,12 +106,13 @@ class App(tk.Tk):
 
         self.content = tk.Frame(self, bg=BG)
         self.content.pack(side="left", fill="both", expand=True)
-        for key in ("home", "check", "settings", "about"):
+        for key in ("home", "check", "report", "settings", "about"):
             page = tk.Frame(self.content, bg=BG, padx=28, pady=24)
             page.place(relx=0, rely=0, relwidth=1, relheight=1)
             self.pages[key] = page
         self._page_home(self.pages["home"])
         self._page_check(self.pages["check"])
+        self._page_report(self.pages["report"])
         self._page_settings(self.pages["settings"])
         self._page_about(self.pages["about"])
 
@@ -162,12 +163,76 @@ class App(tk.Tk):
 
         self.btn = button(page, "开始预检（本地运行，不上传）", self.start, primary=True)
         self.btn.pack(anchor="w", pady=14)
-        c3 = card(page, "报告")
-        c3.pack(fill="both", expand=True, pady=6)
-        self.out = scrolledtext.ScrolledText(c3, wrap="word", relief="flat", bd=0, highlightthickness=0,
-                                             bg="#0D0F13", fg=FG, insertbackground=FG,
-                                             font=(FONT, 11))
-        self.out.pack(fill="both", expand=True)
+        self.status = label(page, "预检完成后自动打开「报告」页；Markdown/HTML 报告同时保存到用户目录。",
+                            11, color=MUTED)
+        self.status.pack(anchor="w", pady=8)
+
+    # ---------- 报告页 ----------
+    def _page_report(self, page):
+        self._header(page, "报告", "先看两张大卡片，再按红色 → 橙色 → 黄色顺序改。")
+        wrap = tk.Frame(page, bg=BG)
+        wrap.pack(fill="both", expand=True)
+        canvas = tk.Canvas(wrap, bg=BG, highlightthickness=0)
+        bar = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        self.report_body = tk.Frame(canvas, bg=BG)
+        win = canvas.create_window((0, 0), window=self.report_body, anchor="nw")
+        self.report_body.bind("<Configure>",
+                              lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
+        canvas.bind_all("<MouseWheel>",
+                        lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+        label(self.report_body, "还没跑预检。去「预检」页选论文，点开始。",
+              12, color=MUTED).pack(anchor="w", pady=20)
+
+    def show_report(self, result, md_path=None, html_path=None):
+        for w in self.report_body.winfo_children():
+            w.destroy()
+        c = summary_cards(result)
+        colors = {"green": "#2E9E5B", "amber": "#D98E2B", "red": "#D64545"}
+        level_colors = {"高": "#D64545", "中": "#E8863A", "低": "#C9A227"}
+        body = self.report_body
+        card1 = tk.Frame(body, bg=colors[c["dup_color"]], padx=22, pady=18)
+        card1.pack(fill="x", pady=(0, 12))
+        label(card1, f"查重预检：约 {c['dup_pct']:.1f}%（{c['dup_level']}）",
+              22, True, "#FFFFFF", bg=colors[c["dup_color"]]).pack(anchor="w")
+        label(card1, "本地字面重合占比，非知网结果 · 健康参考约 10%±3（≤7% 绿 / 7–13% 黄 / >13% 红）",
+              11, color="#FFFFFF", bg=colors[c["dup_color"]]).pack(anchor="w", pady=(4, 0))
+        card2 = tk.Frame(body, bg=colors[c["ai_color"]], padx=22, pady=18)
+        card2.pack(fill="x", pady=(0, 12))
+        label(card2, f"AI 预检：信号等级 {c['ai_level']}",
+              22, True, "#FFFFFF", bg=colors[c["ai_color"]]).pack(anchor="w")
+        label(card2, f"非 AIGC 率 · {c['ai_detail']} · 目标越低越好、别超过 14%",
+              11, color="#FFFFFF", bg=colors[c["ai_color"]]).pack(anchor="w", pady=(4, 0))
+        label(body, f"本地预检非官方结果，不等于知网/维普。已忽略图表标题/变量名/章节标题等误报 "
+                    f"{result.get('ignored_count', 0)} 对。",
+              10, color=MUTED).pack(anchor="w", pady=(0, 14))
+        if not c["issues"]:
+            label(body, "✅ 没发现明显问题。", 13, True).pack(anchor="w")
+        for i, it in enumerate(c["issues"][:40], 1):
+            col = level_colors[it["level"]]
+            row = tk.Frame(body, bg=CARD, padx=16, pady=12,
+                           highlightbackground=col, highlightthickness=2)
+            row.pack(fill="x", pady=5)
+            head = tk.Frame(row, bg=CARD); head.pack(fill="x")
+            tk.Label(head, text=f" {it['level']}风险 ", bg=col, fg="#FFFFFF",
+                     font=(FONT, 10, "bold")).pack(side="left")
+            label(head, f"  {i}. {it['kind']}  {it['sim_text']}   {it['where']}",
+                  11, True, bg=CARD).pack(side="left")
+            label(row, it["text"], 11, bg=CARD, wraplength=660, justify="left").pack(anchor="w", pady=(8, 0))
+            if it["against"]:
+                label(row, it["against"], 10, color=MUTED, bg=CARD,
+                      wraplength=660, justify="left").pack(anchor="w", pady=(4, 0))
+            label(row, "怎么改：" + it["advice"], 11, color="#7CFC9A", bg=CARD,
+                  wraplength=660, justify="left").pack(anchor="w", pady=(6, 0))
+        if md_path:
+            label(body, f"报告文件：{md_path} / {html_path}", 10, color=MUTED).pack(anchor="w", pady=14)
+        self.btn.config(state="normal", text="开始预检（本地运行，不上传）")
+        self.status.config(text="预检完成，已打开报告页。", fg=MUTED)
+        self.show_page("report")
+
 
     def _page_settings(self, page):
         self._header(page, "设置", "学校阈值只做风险提示，不预测官方百分比。")
@@ -244,15 +309,12 @@ class App(tk.Tk):
             html_path = Path.home() / "ThesisPrecheck报告.html"
             md_path.write_text(render_markdown(result), encoding="utf-8")
             html_path.write_text(render_html(result), encoding="utf-8")
-            text = (render_markdown(result)
-                    + f"\n\nMarkdown 报告：{md_path}\nHTML 报告：{html_path}")
+            self.after(0, self.show_report, result, md_path, html_path)
         except Exception as e:
-            text = f"出错：{e}"
-        self.after(0, self.show, text)
+            self.after(0, self.show_error, str(e))
 
-    def show(self, text):
-        self.out.delete("1.0", "end")
-        self.out.insert("1.0", text)
+    def show_error(self, msg):
+        self.status.config(text="出错：" + msg, fg="#E05252")
         self.btn.config(state="normal", text="开始预检（本地运行，不上传）")
 
 
