@@ -39,4 +39,4 @@ jobs:
         shell: bash
         run: |
           if [ "${{ matrix.path }}" != "${{ matrix.asset }}" ]; then cp "${{ matrix.path }}" "${{ matrix.asset }}"; fi
-          gh release upload v0.1.0 "${{ matrix.asset }}" --clobber
+          gh release upload v0.2.0 "${{ matrix.asset }}" --clobber
