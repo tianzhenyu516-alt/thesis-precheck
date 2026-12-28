@@ -216,3 +216,57 @@ class TestNoiseAndSplitting(unittest.TestCase):
         self.assertTrue(c["issues"])
         self.assertEqual(c["issues"][0]["level"], "高")
         self.assertIn("怎么改", render_html(result))
+
+
+class TestV030(unittest.TestCase):
+    def test_interval_tiers_and_histogram(self):
+        from precheck import dup_interval, overlap_histogram, summary_cards
+        result = analyze(ROOT / "examples/sample_thesis.txt",
+                         [ROOT / "examples/refs/ref1.txt"])
+        iv = dup_interval(result)
+        self.assertLessEqual(iv["low"], iv["neutral"])
+        self.assertLessEqual(iv["neutral"], iv["high"])
+        self.assertEqual(set(iv["tiers"]), {"宽松", "标准", "严格"})
+        hist = overlap_histogram(result)
+        self.assertEqual(len(hist), 5)
+        self.assertGreater(sum(h["count"] for h in hist), 0)
+        md = __import__("precheck").render_markdown(result)
+        self.assertIn("本地估计约", md)
+        self.assertIn("连续重合字数分布", md)
+        self.assertIn("官方库仍有", md)
+
+    def test_denominator_excludes_ack_appendix_toc(self):
+        text = ("目录\n第一章 绪论 ........ 1\n第二章 设计 ........ 5\n\n"
+                "摘要：本文研究智能灌溉系统的设计与实现方法问题。\n\n"
+                "第一章 绪论\n灌溉自动化是农业现代化的重要组成部分之一，值得深入研究。\n\n"
+                "参考文献\n[1] 张伟. 智能灌溉综述[J]. 农业工程学报, 2023.\n\n"
+                "致谢\n感谢指导老师的帮助和同学们的支持鼓励与陪伴。\n\n"
+                "附录\n附录里放的是完整的源代码和测试数据记录表格。")
+        result = analyze_text(text)
+        sections = {s.section for s in result["body"]}
+        self.assertTrue(sections <= {"摘要", "绪论", "正文", "结论"})
+        self.assertIn("摘要", sections)
+
+    def test_short_sentence_included(self):
+        sents = split_sentences("滴灌节水效果非常明显。")
+        self.assertEqual(len(sents), 1)  # 9字，MIN_SENTENCE=8 后进比对
+
+    def test_peer_check_and_calibration(self):
+        import tempfile
+        peer_text = "智能灌溉系统能够根据土壤含水量自动控制水泵的启停，从而实现节水灌溉的目标。"
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False,
+                                         encoding="utf-8") as f:
+            f.write(peer_text); peer = Path(f.name)
+        try:
+            result = analyze(ROOT / "examples/sample_thesis.txt", [],
+                             Options(calibration_delta=3.0), peer_paths=[peer])
+        finally:
+            peer.unlink(missing_ok=True)
+        self.assertEqual(result["peer_count"], 1)
+        self.assertTrue(result["peer_hits"])
+        from precheck import dup_interval, render_markdown
+        iv = dup_interval(result)
+        self.assertAlmostEqual(iv["corrected"]["neutral"], iv["neutral"] + 3.0)
+        md = render_markdown(result)
+        self.assertIn("同批次互检", md)
+        self.assertIn("修正", md)

@@ -10,7 +10,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from precheck import Options, analyze, render_html, render_markdown, summary_cards
 
-VERSION = "v0.2.1"
+VERSION = "v0.3.0"
 REPO = "tianzhenyu516-alt/thesis-precheck"
 BG, CARD, CARD2 = "#111318", "#1B1E26", "#232733"
 FG, MUTED, ACCENT = "#F2F4F8", "#9AA3B2", "#FF7A59"
@@ -79,13 +79,57 @@ class App(tk.Tk):
         self.configure(bg=BG)
         self.thesis = tk.StringVar()
         self.refs = []
+        self.peer_paths = []
+        self.last_neutral = None
+        self.config = self._load_config()
         self.school_system = tk.StringVar()
         self.dup_threshold = tk.StringVar(value="13")
         self.aigc_threshold = tk.StringVar(value="14")
         self.update_status = tk.StringVar(value=f"当前版本 {VERSION}")
+        self.actual_dup = tk.StringVar(value=str(self.config.get("actual_dup", "")))
+        self.local_dup = tk.StringVar(value=str(self.config.get("local_dup", "")))
+        self.calib_status = tk.StringVar(value=self._calib_text())
         self.pages, self.nav_btns = {}, {}
         self._build()
         self.show_page("home")
+
+    def _config_path(self):
+        return Path.home() / ".thesisprecheck.json"
+
+    def _load_config(self):
+        try:
+            return json.loads(self._config_path().read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+
+    def _calib_delta(self):
+        d = self.config.get("calibration_delta")
+        return float(d) if isinstance(d, (int, float)) else None
+
+    def _calib_text(self):
+        d = self._calib_delta()
+        if d is None:
+            return "未校准。正式查重后把实际结果填回来，下次报告会显示修正区间（只存本地，不上传）。"
+        return f"已校准：实际比本地估计 {d:+.1f} 个百分点，报告卡片会显示修正区间（只存本地）。"
+
+    def save_calibration(self):
+        try:
+            actual = float(self.actual_dup.get())
+            local = float(self.local_dup.get()) if self.local_dup.get().strip() else self.last_neutral
+            if local is None:
+                raise ValueError
+        except (ValueError, TypeError):
+            messagebox.showwarning("ThesisPrecheck", "填实际查重率%，并先跑一次预检或填当时本地估计%", parent=self)
+            return
+        self.config.update({"actual_dup": actual, "local_dup": local,
+                            "calibration_delta": round(actual - local, 2)})
+        try:
+            self._config_path().write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:
+            messagebox.showwarning("ThesisPrecheck", f"保存失败：{e}", parent=self)
+            return
+        self.calib_status.set(self._calib_text())
+        messagebox.showinfo("ThesisPrecheck", "已保存到本地，下次预检报告显示修正区间。", parent=self)
 
     # ---------- layout ----------
     def _build(self):
@@ -161,6 +205,13 @@ class App(tk.Tk):
         self.ref_label.pack(side="left", fill="x", expand=True)
         button(row2, "选择文件", self.pick_refs).pack(side="left", padx=(10, 0))
 
+        c3 = card(page, "同批次互检（可选）")
+        c3.pack(fill="x", pady=6)
+        row3 = tk.Frame(c3, bg=CARD); row3.pack(fill="x")
+        self.peer_label = label(row3, "未导入（同学自愿交换、本地比对，不上传）", 11, color=MUTED, bg=CARD)
+        self.peer_label.pack(side="left", fill="x", expand=True)
+        button(row3, "导入同学论文文件夹", self.pick_peers).pack(side="left", padx=(10, 0))
+
         self.btn = button(page, "开始预检（本地运行，不上传）", self.start, primary=True)
         self.btn.pack(anchor="w", pady=14)
         self.status = label(page, "预检完成后自动打开「报告」页；Markdown/HTML 报告同时保存到用户目录。",
@@ -196,10 +247,21 @@ class App(tk.Tk):
         body = self.report_body
         card1 = tk.Frame(body, bg=colors[c["dup_color"]], padx=22, pady=18)
         card1.pack(fill="x", pady=(0, 12))
-        label(card1, f"查重预检：约 {c['dup_pct']:.1f}%（{c['dup_level']}）",
-              22, True, "#FFFFFF", bg=colors[c["dup_color"]]).pack(anchor="w")
-        label(card1, "本地字面重合占比，非知网结果 · 健康参考约 10%±3（≤7% 绿 / 7–13% 黄 / >13% 红）",
+        iv = c["interval"]
+        self.last_neutral = round(iv["neutral"], 1)
+        if not self.local_dup.get().strip():
+            self.local_dup.set(str(self.last_neutral))
+        label(card1, f"查重预检：约 {iv['low']:.1f}%–{iv['high']:.1f}%（中性 {iv['neutral']:.1f}%，{c['dup_level']}）",
+              20, True, "#FFFFFF", bg=colors[c["dup_color"]]).pack(anchor="w")
+        label(card1, f"宽松 {iv['tiers']['宽松']:.1f}% · 标准 {iv['tiers']['标准']:.1f}% · 严格 {iv['tiers']['严格']:.1f}%",
               11, color="#FFFFFF", bg=colors[c["dup_color"]]).pack(anchor="w", pady=(4, 0))
+        label(card1, "区间基于本地可见重合，官方库仍有不可见来源；非知网结果 · 健康参考约 10%±3",
+              10, color="#FFFFFF", bg=colors[c["dup_color"]]).pack(anchor="w", pady=(2, 0))
+        if iv["corrected"]:
+            corr = iv["corrected"]
+            label(card1, f"按你回填的实际结果修正（{corr['delta']:+.1f} 个百分点）："
+                         f"约 {corr['low']:.1f}%–{corr['high']:.1f}%（中性 {corr['neutral']:.1f}%）",
+                  11, True, "#FFFFFF", bg=colors[c["dup_color"]]).pack(anchor="w", pady=(4, 0))
         card2 = tk.Frame(body, bg=colors[c["ai_color"]], padx=22, pady=18)
         card2.pack(fill="x", pady=(0, 12))
         label(card2, f"AI 预检：信号等级 {c['ai_level']}",
@@ -227,6 +289,29 @@ class App(tk.Tk):
                       wraplength=660, justify="left").pack(anchor="w", pady=(4, 0))
             label(row, "怎么改：" + it["advice"], 11, color="#7CFC9A", bg=CARD,
                   wraplength=660, justify="left").pack(anchor="w", pady=(6, 0))
+        label(body, "连续重合字数分布", 14, True).pack(anchor="w", pady=(16, 8))
+        peak = max((h["count"] for h in c["histogram"]), default=0) or 1
+        for h in c["histogram"]:
+            row = tk.Frame(body, bg=BG); row.pack(fill="x", pady=2)
+            label(row, h["label"], 11, color=MUTED).pack(side="left")
+            bar = tk.Frame(row, bg="#E8863A", height=14, width=max(2, round(h["count"] / peak * 300)))
+            bar.pack(side="left", padx=10); bar.pack_propagate(False)
+            label(row, f"{h['count']} 对", 11).pack(side="left")
+        if result.get("peer_count"):
+            label(body, f"同批次互检（同学论文 {result['peer_count']} 份）", 14, True).pack(anchor="w", pady=(16, 8))
+            if not result["peer_hits"]:
+                label(body, "✅ 与导入的同学论文未发现明显重合。", 12).pack(anchor="w")
+            for sim, longest, a, b in result["peer_hits"][:20]:
+                col = "#D64545" if sim >= 0.5 or longest >= 20 else "#E8863A"
+                row = tk.Frame(body, bg=CARD, padx=16, pady=12, highlightbackground=col, highlightthickness=2)
+                row.pack(fill="x", pady=5)
+                label(row, f"相似度 {sim:.0%} · 连续相同 {longest} 字   {a.section} 第{a.para + 1}段",
+                      11, True, bg=CARD).pack(anchor="w")
+                label(row, a.text, 11, bg=CARD, wraplength=660, justify="left").pack(anchor="w", pady=(8, 0))
+                label(row, f"对照 {b.source} 第{b.para + 1}段：{b.text}", 10, color=MUTED, bg=CARD,
+                      wraplength=660, justify="left").pack(anchor="w", pady=(4, 0))
+                label(row, "怎么改：同批次互检最容易被标红，务必换说法或删改。", 11,
+                      color="#7CFC9A", bg=CARD).pack(anchor="w", pady=(6, 0))
         if md_path:
             label(body, f"报告文件：{md_path} / {html_path}", 10, color=MUTED).pack(anchor="w", pady=14)
         self.btn.config(state="normal", text="开始预检（本地运行，不上传）")
@@ -244,6 +329,16 @@ class App(tk.Tk):
             row = tk.Frame(c, bg=CARD); row.pack(fill="x", pady=6)
             label(row, text, 11, bg=CARD).pack(side="left")
             entry(row, var, width=18).pack(side="right", ipady=6)
+        c2 = card(page, "我的实际查重结果（校准）")
+        c2.pack(fill="x", pady=6)
+        for text, var in [("实际查重率 %（知网/维普查完填）", self.actual_dup),
+                          ("当时本地中性估计 %", self.local_dup)]:
+            row = tk.Frame(c2, bg=CARD); row.pack(fill="x", pady=6)
+            label(row, text, 11, bg=CARD).pack(side="left")
+            entry(row, var, width=18).pack(side="right", ipady=6)
+        button(c2, "保存校准（只存本地）", self.save_calibration, primary=True).pack(anchor="w", pady=(8, 4))
+        tk.Label(c2, textvariable=self.calib_status, bg=CARD, fg=MUTED, font=(FONT, 10),
+                 wraplength=640, justify="left").pack(anchor="w")
         label(page, "默认：重复率线 13%（健康区 7%–13%），AI 线 14%。学校通知另有线就改这里。",
               10, color=MUTED).pack(anchor="w", pady=10)
 
@@ -258,6 +353,12 @@ class App(tk.Tk):
         # status label bound to var
         tk.Label(c, textvariable=self.update_status, bg=CARD, fg=MUTED,
                  font=(FONT, 11)).pack(anchor="w")
+        c2 = card(page, "路线图")
+        c2.pack(fill="x", pady=6)
+        label(c2, "内置迷你比对库（公共语料）是下个大版本的核心，正在准备；\n"
+                  "本版先用区间估计 + 同批次互检 + 实际结果校准缩小差距。\n"
+                  "校准数据只存你电脑本地，不上传、不汇总。",
+              11, color=MUTED, bg=CARD, justify="left").pack(anchor="w")
 
     # ---------- actions ----------
     def _initial_dir(self):
@@ -274,6 +375,13 @@ class App(tk.Tk):
             self.thesis.set(p)
             self.thesis_label.config(text="已选：" + p, fg=ACCENT)
 
+    def pick_peers(self):
+        d = filedialog.askdirectory(parent=self, title="选择同学论文文件夹", initialdir=self._initial_dir())
+        if d:
+            self.peer_paths = sorted(q for q in Path(d).iterdir()
+                                      if q.suffix.lower() in (".docx", ".pdf", ".txt", ".md"))
+            self.peer_label.config(text=f"已导入 {len(self.peer_paths)} 份同学论文（{Path(d).name}）")
+
     def pick_refs(self):
         ps = filedialog.askopenfilenames(
             parent=self, title="选择参考文献（可多选）", initialdir=self._initial_dir(),
@@ -288,7 +396,8 @@ class App(tk.Tk):
             return float(v) if v else None
         return Options(school_system=self.school_system.get().strip(),
                        dup_threshold=parse(self.dup_threshold),
-                       aigc_threshold=parse(self.aigc_threshold))
+                       aigc_threshold=parse(self.aigc_threshold),
+                       calibration_delta=self._calib_delta())
 
     def start(self):
         if not self.thesis.get():
@@ -304,7 +413,7 @@ class App(tk.Tk):
 
     def work(self, options):
         try:
-            result = analyze(Path(self.thesis.get()), self.refs, options)
+            result = analyze(Path(self.thesis.get()), self.refs, options, peer_paths=self.peer_paths)
             md_path = Path.home() / "ThesisPrecheck报告.md"
             html_path = Path.home() / "ThesisPrecheck报告.html"
             md_path.write_text(render_markdown(result), encoding="utf-8")
